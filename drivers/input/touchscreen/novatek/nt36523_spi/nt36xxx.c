@@ -22,6 +22,9 @@
 #include <linux/gpio.h>
 #include <linux/proc_fs.h>
 #include <linux/input/mt.h>
+#include <linux/fb.h>
+#include <linux/notifier.h>
+#include "../../../../misc/mediatek/lcm/inc/smcdsd_notify.h"
 #include <linux/of_gpio.h>
 #include <linux/of_irq.h>
 
@@ -2952,6 +2955,51 @@ static int nvt_ts_fw_update_on_probe(void)
 	return ret;
 }
 
+/*
+ * Resume watchdog.
+ * The sec input flow only suspends/resumes this IC when userspace writes
+ * /sys/class/sec/tsp/enabled ("<state>,<early|late>"). On ROMs where that
+ * write is missing/incomplete the IC stays suspended after the first screen
+ * off (re-probe via unbind/bind is the only way out). Watch the framebuffer
+ * unblank event (smcdsd chain, what mtkfb emits) in-kernel and resume if the
+ * sysfs path did not.
+ */
+static struct notifier_block nvt_fb_nb;
+static struct delayed_work nvt_resume_wd_work;
+static bool nvt_fb_registered;
+
+static void nvt_resume_wd_func(struct work_struct *work)
+{
+	if (!ts || ts->power_status == POWER_ON_STATUS)
+		return;
+
+	input_err(true, &ts->client->dev,
+			"%s: display is on but power_status=%d, resuming from watchdog\n",
+			__func__, ts->power_status);
+	nvt_ts_early_resume(&ts->client->dev);
+	nvt_ts_resume(&ts->client->dev);
+}
+
+static int nvt_fb_notifier_cb(struct notifier_block *nb, unsigned long event, void *data)
+{
+	struct fb_event *evdata = data;
+	int *blank;
+
+	if (event != SMCDSD_EVENT_BLANK || !evdata || !evdata->data || !ts)
+		return NOTIFY_DONE;
+
+	blank = evdata->data;
+	input_info(true, &ts->client->dev, "%s: blank=%d power_status=%d\n",
+			__func__, *blank, ts->power_status);
+
+	if (*blank == FB_BLANK_UNBLANK)
+		schedule_delayed_work(&nvt_resume_wd_work, msecs_to_jiffies(500));
+	else
+		cancel_delayed_work(&nvt_resume_wd_work);
+
+	return NOTIFY_DONE;
+}
+
 /*******************************************************
 Description:
 	Novatek touchscreen driver probe function.
@@ -3282,6 +3330,13 @@ static int32_t nvt_ts_probe(struct spi_device *client)
 				__func__, ts->prox_in_aot ? "Support" : "Not support");
 
 	nvt_irq_enable(true);
+	INIT_DELAYED_WORK(&nvt_resume_wd_work, nvt_resume_wd_func);
+	nvt_fb_nb.notifier_call = nvt_fb_notifier_cb;
+	if (smcdsd_register_notifier(&nvt_fb_nb))
+		input_err(true, &client->dev, "%s: smcdsd_register_notifier failed\n", __func__);
+	else
+		nvt_fb_registered = true;
+
 	input_info(true, &client->dev, "%s : end\n", __func__);
 
 	return 0;
@@ -3387,6 +3442,12 @@ static int32_t nvt_ts_remove(struct spi_device *client)
 #if IS_ENABLED(CONFIG_VBUS_NOTIFIER)
 	cancel_delayed_work_sync(&ts->work_vbus);
 #endif
+	if (nvt_fb_registered) {
+		smcdsd_unregister_notifier(&nvt_fb_nb);
+		nvt_fb_registered = false;
+	}
+	cancel_delayed_work_sync(&nvt_resume_wd_work);
+
 	cancel_delayed_work_sync(&ts->work_print_info);
 
 	nvt_ts_sec_fn_remove(ts);
