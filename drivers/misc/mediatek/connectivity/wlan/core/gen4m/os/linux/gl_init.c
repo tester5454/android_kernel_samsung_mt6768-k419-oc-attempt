@@ -6002,12 +6002,15 @@ static int32_t wlanProbe(void *pvData, void *pvDriverData)
 			&prChipInfo);
 
 #if CFG_TC10_FEATURE
-		if (prGlueInfo->fgNvramAvailable == FALSE) {
-			i4Status = -EIO;
-			DBGLOG(INIT, ERROR, "wlanProbe: Nvram load failed\n");
-			eFailReason = ADAPTER_START_FAIL;
-			break;
-		}
+		/*
+		 * Stock TC10 aborts the probe when wlan_assistant has not pushed
+		 * NVRAM yet. Custom ROMs may not ship/run it; every other path
+		 * (wlan_lib.c, gl_kal.c) already handles fgNvramAvailable == FALSE
+		 * with defaults, so continue instead of failing Wi-Fi on.
+		 */
+		if (prGlueInfo->fgNvramAvailable == FALSE)
+			DBGLOG(INIT, WARN,
+				"wlanProbe: Nvram not available, continuing with defaults\n");
 #endif
 
 		if (wlanAdapterStart(prAdapter,
