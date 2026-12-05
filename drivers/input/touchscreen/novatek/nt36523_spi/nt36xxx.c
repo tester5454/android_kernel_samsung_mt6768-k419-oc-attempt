@@ -2968,16 +2968,59 @@ static struct notifier_block nvt_fb_nb;
 static struct delayed_work nvt_resume_wd_work;
 static bool nvt_fb_registered;
 
+static int nvt_wd_pass;
+
 static void nvt_resume_wd_func(struct work_struct *work)
 {
-	if (!ts || ts->power_status == POWER_ON_STATUS)
+	int ret;
+
+	if (!ts || ts->shutdown_called)
 		return;
 
-	input_err(true, &ts->client->dev,
-			"%s: display is on but power_status=%d, resuming from watchdog\n",
-			__func__, ts->power_status);
-	nvt_ts_early_resume(&ts->client->dev);
-	nvt_ts_resume(&ts->client->dev);
+	/* two passes after every unblank: +500ms and +2500ms */
+	if (nvt_wd_pass++ == 0)
+		schedule_delayed_work(&nvt_resume_wd_work, msecs_to_jiffies(2000));
+
+	if (ts->power_status != POWER_ON_STATUS) {
+		input_err(true, &ts->client->dev,
+				"%s: display is on but power_status=%d, resuming from watchdog\n",
+				__func__, ts->power_status);
+		nvt_ts_early_resume(&ts->client->dev);
+		nvt_ts_resume(&ts->client->dev);
+	}
+
+	/*
+	 * The driver believes touch is on. Verify the FW is really running:
+	 * a running FW leaves RESET_COMPLETE in 0xA0..0xAF, a wiped/reset IC
+	 * reads 0. (The display driver owns RESX on this TDDI; if it pulsed it
+	 * while we were not looking, the FW is gone but power_status says ON.)
+	 */
+	mutex_lock(&ts->lock);
+	ret = nvt_check_fw_reset_state(RESET_STATE_INIT);
+	if (!ret) {
+		input_info(true, &ts->client->dev, "%s: pass %d, FW alive\n", __func__, nvt_wd_pass);
+		mutex_unlock(&ts->lock);
+		return;
+	}
+
+	input_err(true, &ts->client->dev, "%s: pass %d, FW NOT running, reloading\n", __func__, nvt_wd_pass);
+
+	nvt_irq_enable(false);
+	nvt_ts_release_all_finger(ts);
+
+	if (nvt_update_firmware(ts->platdata->firmware_name))
+		input_err(true, &ts->client->dev, "%s: FW reload failed\n", __func__);
+	else
+		nvt_check_fw_reset_state(RESET_STATE_REK);
+
+	nvt_ts_mode_restore(ts);
+	if (ts->ear_detect_mode)
+		set_ear_detect(ts, ts->ear_detect_mode, false);
+
+	nvt_irq_enable(true);
+	mutex_unlock(&ts->lock);
+
+	input_info(true, &ts->client->dev, "%s: FW reload done\n", __func__);
 }
 
 static int nvt_fb_notifier_cb(struct notifier_block *nb, unsigned long event, void *data)
@@ -2992,8 +3035,10 @@ static int nvt_fb_notifier_cb(struct notifier_block *nb, unsigned long event, vo
 	input_info(true, &ts->client->dev, "%s: blank=%d power_status=%d\n",
 			__func__, *blank, ts->power_status);
 
-	if (*blank == FB_BLANK_UNBLANK)
+	if (*blank == FB_BLANK_UNBLANK) {
+		nvt_wd_pass = 0;
 		schedule_delayed_work(&nvt_resume_wd_work, msecs_to_jiffies(500));
+	}
 	else
 		cancel_delayed_work(&nvt_resume_wd_work);
 
