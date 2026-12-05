@@ -2221,7 +2221,13 @@ static void ear_detect_enable(void *device_data)
 		ts->ear_detect_mode = sec->cmd_param[0];
 	}
 
-	if (ts->power_status == POWER_OFF_STATUS || ts->power_status == LP_MODE_EXIT) {
+	/*
+	 * In LP_MODE_STATUS the panel/IC reset is held and the FW does not
+	 * consume host commands (0x50 stays latched, every retry fails).
+	 * Defer the request: nvt_ts_resume() re-applies ear_detect_mode.
+	 */
+	if (ts->power_status == POWER_OFF_STATUS || ts->power_status == LP_MODE_EXIT ||
+			ts->power_status == LP_MODE_STATUS) {
 		ts->ed_reset_flag = true;
 		input_err(true, &ts->client->dev, "%s: not handle cmd, power state(%d)!\n",
 					__func__, ts->power_status);
@@ -5801,8 +5807,12 @@ static ssize_t protos_event_store(struct device *dev,
 		return -EINVAL;
 	}
 
-	if (ts->power_status == POWER_OFF_STATUS) {
-		input_err(true, &ts->client->dev, "%s: POWER_STATUS : OFF!\n", __func__);
+	if (ts->power_status == POWER_OFF_STATUS || ts->power_status == LP_MODE_STATUS ||
+			ts->power_status == LP_MODE_EXIT) {
+		ts->ear_detect_mode = data;
+		ts->ed_reset_flag = true;
+		input_err(true, &ts->client->dev, "%s: deferred, power state(%d)\n",
+				__func__, ts->power_status);
 		return count;
 	}
 
