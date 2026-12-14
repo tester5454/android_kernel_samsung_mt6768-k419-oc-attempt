@@ -1452,6 +1452,9 @@
 &sec_battery {
 		pinctrl-names = "default";
 
+		/* torch/flash on battery only (buck off): use FLASH_BOOST instead of SUSPEND */
+		battery,set_fledon_buckoff_state;
+
 		battery,batt_data_version = <1>;
 		battery,chip_vendor = "MTK";
 

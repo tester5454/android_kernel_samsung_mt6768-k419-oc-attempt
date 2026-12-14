@@ -287,7 +287,7 @@ int sm5714_charger_oper_table_init(struct sm5714_dev *sm5714)
 		return -EINVAL;
 	}
 
-	oper_info = kmalloc(sizeof(struct sm5714_charger_oper_info), GFP_KERNEL);
+	oper_info = kzalloc(sizeof(struct sm5714_charger_oper_info), GFP_KERNEL);
 	if (oper_info == NULL)
 		return -ENOMEM;
 
@@ -310,6 +310,14 @@ int sm5714_charger_oper_table_init(struct sm5714_dev *sm5714)
 
 	oper_info->factory_RID = 0;
 
+	/*
+	 * Torch/flash on battery only: the battery driver parks the charger in
+	 * SUSPEND (buck off), and SUSPEND|TORCH maps to OP_MODE_SUSPEND, so the
+	 * LED boost never starts. Always leave SUSPEND for FLASH_BOOST while
+	 * torch/flash is active; the DT property can no longer disable it.
+	 */
+	oper_info->set_fledon_buckoff_state = true;
+
 	np = of_find_node_by_name(NULL, "battery");
 	if (!np) {
 		dev_err(sm5714->dev, "%s: can't find battery node\n", __func__);
@@ -324,7 +332,7 @@ int sm5714_charger_oper_table_init(struct sm5714_dev *sm5714)
 		oper_info->set_factory_619k = of_property_read_bool(np, "battery,set_factory_619k");
 		pr_info("%s: battery,set_factory_619k %d\n", __func__,
 			oper_info->set_factory_619k);
-		oper_info->set_fledon_buckoff_state = of_property_read_bool(np, "battery,set_fledon_buckoff_state");
+		oper_info->set_fledon_buckoff_state |= of_property_read_bool(np, "battery,set_fledon_buckoff_state");
 		pr_info("%s: battery,set_fledon_buckoff_state %d\n", __func__,
 			oper_info->set_fledon_buckoff_state);
 	}
