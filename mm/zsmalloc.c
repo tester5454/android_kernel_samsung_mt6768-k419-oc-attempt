@@ -2461,14 +2461,32 @@ static int zs_register_shrinker(struct zs_pool *pool)
 #define ZS_COMPACT_THRESHOLD	1024
 #define ZS_COMPACT_INTERVAL	1
 
-struct zs_pool *g_pool;
+/*
+ * g_pool is the pool used for opportunistic compaction from the app mmput
+ * hook. It is RCU protected: readers (try_schedule_zs_compact) may run on any
+ * CPU while zram resets/recreates the pool, so zs_destroy_pool() must unpublish
+ * it and wait for readers before freeing the pool (otherwise g_pool dangles and
+ * zs_compactable() walks freed memory).
+ */
+static struct zs_pool __rcu *g_pool;
+static DEFINE_SPINLOCK(g_pool_lock);
 
 static void do_zs_compact(struct work_struct *work)
 {
 	unsigned long pages_freed;
-	if (g_pool) {
-		pages_freed = zs_compact(g_pool);
-		pr_info("zs_compact pages_freed=%d", pages_freed);
+	struct zs_pool *pool;
+
+	/*
+	 * zs_destroy_pool() clears g_pool and then cancel_work_sync()s this
+	 * work, so the pool cannot be freed while we are running.
+	 */
+	rcu_read_lock();
+	pool = rcu_dereference(g_pool);
+	rcu_read_unlock();
+
+	if (pool) {
+		pages_freed = zs_compact(pool);
+		pr_info("zs_compact pages_freed=%lu", pages_freed);
 	}
 }
 static DECLARE_WORK(zs_compact_work, do_zs_compact);
@@ -2494,16 +2512,22 @@ static bool zs_compactable(struct zs_pool *pool, unsigned int pages)
 	return false;
 }
 
-void try_schedule_zs_compact()
+void try_schedule_zs_compact(void)
 {
 	static unsigned long resume = INITIAL_JIFFIES;
+	struct zs_pool *pool;
 
-	if (time_is_before_jiffies(resume) &&
-			!work_pending(&zs_compact_work) &&
-			zs_compactable(g_pool, ZS_COMPACT_THRESHOLD)) {
+	if (!time_is_before_jiffies(resume) ||
+			work_pending(&zs_compact_work))
+		return;
+
+	rcu_read_lock();
+	pool = rcu_dereference(g_pool);
+	if (pool && zs_compactable(pool, ZS_COMPACT_THRESHOLD)) {
 		resume = jiffies + ZS_COMPACT_INTERVAL * HZ;
 		schedule_work(&zs_compact_work);
 	}
+	rcu_read_unlock();
 }
 
 /**
@@ -2616,8 +2640,10 @@ struct zs_pool *zs_create_pool(const char *name)
 	if (zs_register_migration(pool))
 		goto err;
 
-	if (!g_pool)
-		g_pool = pool;
+	spin_lock(&g_pool_lock);
+	if (!rcu_access_pointer(g_pool))
+		rcu_assign_pointer(g_pool, pool);
+	spin_unlock(&g_pool_lock);
 
 	register_on_app_mmput_callback(try_schedule_zs_compact);
 
@@ -2640,6 +2666,25 @@ EXPORT_SYMBOL_GPL(zs_create_pool);
 void zs_destroy_pool(struct zs_pool *pool)
 {
 	int i;
+	bool was_g_pool = false;
+
+	/*
+	 * Unpublish g_pool before anything is freed. Without this the first
+	 * pool (e.g. zram0 after an init-time reset/resize) stays in g_pool
+	 * forever and the mmput hook dereferences freed memory.
+	 */
+	spin_lock(&g_pool_lock);
+	if (rcu_access_pointer(g_pool) == pool) {
+		RCU_INIT_POINTER(g_pool, NULL);
+		was_g_pool = true;
+	}
+	spin_unlock(&g_pool_lock);
+	if (was_g_pool) {
+		/* wait for in-flight try_schedule_zs_compact() readers */
+		synchronize_rcu();
+		/* and for a queued/running do_zs_compact() */
+		cancel_work_sync(&zs_compact_work);
+	}
 
 	zs_unregister_shrinker(pool);
 	zs_unregister_migration(pool);
