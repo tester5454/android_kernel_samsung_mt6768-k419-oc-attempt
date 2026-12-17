@@ -21,6 +21,7 @@
 #include <linux/of_gpio.h>
 #endif
 #include <linux/moduleparam.h>
+#include <linux/reboot.h>
 #ifndef CONFIG_SEC_KEY_NOTIFIER
 #include <linux/gpio_keys.h>
 #else
@@ -59,6 +60,15 @@ extern int mtk_pmic_homekey_status(void);
 static bool hard_reset_hook_enable = 1;
 module_param_named(hard_reset_hook_enable, hard_reset_hook_enable, bool, 0664);
 MODULE_PARM_DESC(hard_reset_hook_enable, "1: Enabled, 0: Disabled");
+
+/*
+ * 1: key-combo reset does a plain warm restart (keeps the full ramoops console
+ *    log of the hung boot, no all-task panic dump overwriting it)
+ * 0: stock Samsung behaviour (BUG() -> full panic dump)
+ */
+static bool hard_reset_nodump = 1;
+module_param_named(hard_reset_nodump, hard_reset_nodump, bool, 0664);
+MODULE_PARM_DESC(hard_reset_nodump, "1: warm restart without panic dump, 0: BUG() dump");
 
 static bool is_hard_reset_key(unsigned int code)
 {
@@ -131,6 +141,17 @@ static enum hrtimer_restart hard_reset_hook_callback(struct hrtimer *hrtimer)
 
 	pr_err("Hard Reset\n");
 	hard_reset_occurred = true;
+	if (hard_reset_nodump) {
+		pr_err("Hard Reset: warm restart, skipping panic dump\n");
+		emergency_restart();
+		/*
+		 * Should never get here. If the restart did not take effect,
+		 * fall through to the stock BUG() so the key combo can never
+		 * fail to reset the device.
+		 */
+		mdelay(2000);
+		pr_err("Hard Reset: warm restart failed, falling back to BUG()\n");
+	}
 	BUG();
 	return HRTIMER_RESTART;
 }
